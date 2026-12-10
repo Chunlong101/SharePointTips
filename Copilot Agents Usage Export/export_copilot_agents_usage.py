@@ -33,7 +33,13 @@ import sys
 import time
 from pathlib import Path
 
-from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+from playwright.sync_api import (
+    Error as PlaywrightError,
+    Locator,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+    sync_playwright,
+)
 
 REPORT_URL = "https://admin.cloud.microsoft/?#/reportsUsage/CopilotDeclarativeAgentsV2"
 TABS = ["Users", "Agents", "Users & agents"]
@@ -49,20 +55,156 @@ def is_login_page(url: str) -> bool:
     return bool(LOGIN_HOST_PATTERN.search(url or ""))
 
 
-def wait_for_agents_report(page: Page, timeout_ms: int) -> None:
-    """Wait until the Agents usage report is loaded, with sidebar fallback."""
-    target_tablist = page.locator('[role="tablist"]').filter(has_text="Users & agents").first
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    fallback_attempted = False
+def _is_visible_safe(locator: Locator) -> bool:
+    try:
+        return locator.first.is_visible()
+    except PlaywrightError:
+        return False
+
+
+def _pick_account_tile(page: Page, account: str | None) -> Locator | None:
+    """Select the target account tile on Entra ID's 'Pick an account' (#tilesHolder) screen."""
+    containers = page.locator("#tilesHolder .tile-container").filter(
+        has_not=page.locator("#otherTile")
+    )
+    count = containers.count()
+    if count == 0:
+        return None
+
+    signed_in_fallback: Locator | None = None
+    first_fallback: Locator | None = None
+
+    for i in range(count):
+        container = containers.nth(i)
+        btn = container.locator('[role="button"][data-test-id], [role="button"]').first
+        if not _is_visible_safe(btn):
+            continue
+
+        if first_fallback is None:
+            first_fallback = btn
+
+        try:
+            test_id = (btn.get_attribute("data-test-id") or "").strip()
+            text = container.inner_text() or ""
+        except PlaywrightError:
+            continue
+
+        if account:
+            needle = account.strip().lower()
+            if needle == test_id.lower() or needle in text.lower():
+                return btn
+        elif signed_in_fallback is None and re.search(r"signed\s+in", text, re.I):
+            signed_in_fallback = btn
+
+    if account:
+        return None
+    return signed_in_fallback or first_fallback
+
+
+def try_complete_silent_auth(page: Page, account: str | None = None, timeout_s: float = 20.0) -> bool:
+    """
+    Wait for silent SSO redirects and handle Entra ID's 'Pick an account' / 'Stay signed in?'
+    prompts in non-interactive mode. Returns True if redirected off the login host.
+    """
+    deadline = time.monotonic() + timeout_s
+    tile_clicked = False
+    kmsi_clicked = False
+
+    interactive_prompt = page.locator(
+        "input[type='email'], input[name='loginfmt'], input[type='password'], "
+        "#idDiv_SAOTCS_Proofs, #idTxtBx_SAOTCC_OTC, #idRichContext_DisplaySign"
+    )
 
     while time.monotonic() < deadline:
-        if target_tablist.is_visible():
+        if not is_login_page(page.url):
+            return True
+
+        if _is_visible_safe(interactive_prompt):
+            return False
+
+        if not tile_clicked and _is_visible_safe(page.locator("#tilesHolder")):
+            tile = _pick_account_tile(page, account)
+            if tile is None:
+                if account:
+                    log(f"Account '{account}' not found on the 'Pick an account' screen.")
+                return False
+            log("Account picker detected; selecting signed-in account...")
+            try:
+                tile.click(timeout=5000)
+                tile_clicked = True
+            except PlaywrightError:
+                pass
+            page.wait_for_timeout(1000)
+            continue
+
+        if not kmsi_clicked and _is_visible_safe(page.locator("#kmsiTitle")):
+            yes_btn = page.locator("#idSIButton9").first
+            if _is_visible_safe(yes_btn):
+                log("'Stay signed in?' prompt detected; clicking Yes...")
+                try:
+                    yes_btn.click(timeout=5000)
+                    kmsi_clicked = True
+                except PlaywrightError:
+                    pass
+                page.wait_for_timeout(1000)
+                continue
+
+        page.wait_for_timeout(500)
+
+    return not is_login_page(page.url)
+
+
+def wait_for_agents_report(page: Page, timeout_ms: int, fail_on_no_permission: bool = True) -> None:
+    """Wait until the Agents usage report is loaded, with sidebar fallback."""
+    target_tablist = page.locator('[role="tablist"]').filter(has_text="Users & agents").first
+    no_perm_heading = page.get_by_text(
+        re.compile(r"Switch to an account that has permission|doesn.?t have permission to view or manage", re.I)
+    ).first
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    fallback_attempted = False
+    redirect_to_report_attempted = False
+    no_perm_logged = False
+
+    while time.monotonic() < deadline:
+        if _is_visible_safe(target_tablist):
             return
+
+        if not is_login_page(page.url) and _is_visible_safe(no_perm_heading):
+            if fail_on_no_permission:
+                raise PermissionError(
+                    "Signed-in account does not have permission to view Microsoft 365 admin center. "
+                    "Re-run with --login (or pass --account <admin@tenant> when multiple accounts exist)."
+                )
+            if not no_perm_logged:
+                log(
+                    "Current account lacks admin permission. Please click 'Switch to an account "
+                    "that has permission' in the Edge window and sign in with your admin account..."
+                )
+                no_perm_logged = True
+            page.wait_for_timeout(500)
+            continue
+
+        # After switching accounts, M365 admin center often lands on #/homepage instead of reportsUsage
+        if (
+            not redirect_to_report_attempted
+            and "admin.cloud.microsoft" in page.url
+            and "reportsUsage" not in page.url
+            and not is_login_page(page.url)
+            and ("homepage" in page.url.lower() or _is_visible_safe(page.locator("nav, [role='navigation']")))
+        ):
+            log(f"Admin center loaded at {page.url}; navigating to Copilot Agents report...")
+            try:
+                page.goto(REPORT_URL, wait_until="domcontentloaded", timeout=60000)
+                redirect_to_report_attempted = True
+            except PlaywrightError:
+                pass
+            page.wait_for_timeout(1000)
+            continue
 
         # If redirected to general /reportsUsage without opening Agents, click via in-page nav
         if not fallback_attempted and "reportsUsage" in page.url and not is_login_page(page.url):
             copilot_menu = page.get_by_role("menuitem", name=re.compile(r"Microsoft 365 Copilot", re.I)).first
-            if copilot_menu.is_visible():
+            if _is_visible_safe(copilot_menu):
                 log("On general Usage page; expanding 'Microsoft 365 Copilot' -> 'Agents'...")
                 try:
                     copilot_menu.click(timeout=5000)
@@ -228,6 +370,12 @@ def parse_args() -> argparse.Namespace:
         help="Directory to save exported CSV files (default: ./exports/YYYY-MM-DD).",
     )
     parser.add_argument(
+        "--account",
+        type=str,
+        default=None,
+        help="Optional account email/UPN to select if Microsoft's 'Pick an account' screen appears.",
+    )
+    parser.add_argument(
         "--login-timeout",
         type=int,
         default=300,
@@ -273,19 +421,31 @@ def main() -> int:
 
             if is_login_page(page.url):
                 if not interactive_login:
+                    if not try_complete_silent_auth(page, account=args.account):
+                        log(
+                            "ERROR: Session expired or not signed in (redirected to Microsoft sign-in). "
+                            "Run with --login to sign in interactively."
+                        )
+                        return 2
+                    wait_for_agents_report(page, timeout_ms=60000)
+                    log("Copilot Agents report loaded.")
+                else:
                     log(
-                        "ERROR: Session expired or not signed in (redirected to Microsoft sign-in). "
-                        "Run with --login to sign in interactively."
+                        f"Please complete sign-in / MFA in the Edge window "
+                        f"(waiting up to {args.login_timeout}s)..."
                     )
-                    return 2
-                log(
-                    f"Please complete sign-in / MFA in the Edge window "
-                    f"(waiting up to {args.login_timeout}s)..."
-                )
-                wait_for_agents_report(page, timeout_ms=args.login_timeout * 1000)
-                log("Sign-in confirmed and Copilot Agents report loaded.")
+                    wait_for_agents_report(
+                        page, timeout_ms=args.login_timeout * 1000, fail_on_no_permission=False
+                    )
+                    log("Sign-in confirmed and Copilot Agents report loaded.")
             else:
-                wait_for_agents_report(page, timeout_ms=60000)
+                if interactive_login:
+                    log(f"Waiting for Copilot Agents report (up to {args.login_timeout}s)...")
+                wait_for_agents_report(
+                    page,
+                    timeout_ms=args.login_timeout * 1000 if interactive_login else 60000,
+                    fail_on_no_permission=not interactive_login,
+                )
                 log("Copilot Agents report loaded.")
 
             if args.login_only:
@@ -314,6 +474,9 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except PermissionError as exc:
+        log(f"ERROR: {exc}")
+        sys.exit(2)
     except PlaywrightTimeoutError as exc:
         log(f"ERROR: {exc}")
         sys.exit(1)
