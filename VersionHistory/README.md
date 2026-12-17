@@ -11,7 +11,7 @@ Deletes historical file versions created within a specific UTC time window using
 #### Comparison with `New-SPOSiteFileVersionBatchDeleteJob`
 
 | Feature | `New-SPOSiteFileVersionBatchDeleteJob` (SPO Native) | `Remove-FileVersionsByDateRange.ps1` (PnP.PowerShell) |
-|---|---|---|
+|:---|:---|:---|
 | **Deletion Rule** | Delete versions *older* than X days, or keep only the *latest N* versions | Delete **only** historical versions created within `[StartUtc, EndUtc]` |
 | **Preserves Older Versions?** | No (oldest versions are trimmed first) | Yes (versions before `StartUtc` and after `EndUtc` stay untouched) |
 | **Scope** | Entire site collection | Target library, or a single folder via `-FolderServerRelativeUrl` |
@@ -86,7 +86,7 @@ Archived 2017 CSOM-based version listing script and its bundled dependencies, re
 #### 与原生`New-SPOSiteFileVersionBatchDeleteJob`的区别
 
 | 对比维度 | `New-SPOSiteFileVersionBatchDeleteJob`(SPO原生) | `Remove-FileVersionsByDateRange.ps1`(本脚本) |
-|---|---|---|
+|:---|:---|:---|
 | **删除规则** | 删除早于指定天数的旧版本，或仅保留最新N个版本 | **精准删除**`[StartUtc, EndUtc]`时间窗内产生的历史版本 |
 | **是否保留更早版本** | 否（优先清理最旧版本） | 是（`StartUtc`之前与`EndUtc`之后的版本均不受影响） |
 | **作用范围** | 整个站点集 | 指定文档库，或通过`-FolderServerRelativeUrl`限定单个目录 |
